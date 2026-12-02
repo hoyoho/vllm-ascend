@@ -1118,6 +1118,11 @@ public:
         position = 0;
         if (vecEmitGM) {
             EmitHandoff(emitBase, vecEmitMask);
+            if (error) {
+                // Some tiles may already contain final outputs instead of staging.
+                Publish(false);
+                return;
+            }
         } else {
             for (int32_t row = first; row < end; ++row) {
                 int32_t count = 0, compactCount = 0;
