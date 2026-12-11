@@ -598,6 +598,24 @@ class ExpertOffloadConfig:
 
 
 @config
+class HiSparseConfig:
+    """HiSparse host-side Resolve controls.
+
+    `host_resolve` routes the decode Resolve to the CPU implementation,
+    enqueued as D2H -> aclrtLaunchHostFunc -> H2D on the ACL stream. Prefill
+    and unsupported inputs stay on the native device resolver.
+    """
+
+    host_resolve: bool = False
+    # Worker threads for one host Resolve call. `0` (default) uses every core
+    # the launcher handed to the worker; with no cpuset it assumes one worker per
+    # visible NPU and splits the box between them. The call is latency-bound on
+    # random memory access, so give each worker a disjoint NUMA node and leave
+    # this at 0. See host_threads.thread_budget for the measurements.
+    host_resolve_threads: int = Field(default=0, ge=0)
+
+
+@config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
 
@@ -831,6 +849,7 @@ class AscendConfig:
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
+    hisparse_config: HiSparseConfig = dataclasses.field(default_factory=HiSparseConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)

@@ -9,6 +9,7 @@ replay. Workspaces are owned by the bound cache operations.
 from __future__ import annotations
 
 import math
+import sys
 
 import torch
 from vllm.triton_utils import triton
@@ -25,6 +26,21 @@ from vllm_ascend.ops.triton.hisparse import (
     pack_written_slot_keys,
     scatter_packed_kv_kernel,
 )
+
+_HOST_RESOLVE_ENABLED: bool | None = None
+
+
+def _host_resolve_enabled() -> bool:
+    global _HOST_RESOLVE_ENABLED
+    if _HOST_RESOLVE_ENABLED is None:
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        try:
+            _HOST_RESOLVE_ENABLED = get_ascend_config().hisparse_config.host_resolve
+        except RuntimeError:
+            return False
+    return _HOST_RESOLVE_ENABLED
+
 
 _SORT_MIN_DIRECT_TILES = 64 * 1024
 _SORT_BUFFER_LIMIT_BYTES = 768 * 1024
@@ -57,7 +73,15 @@ class ResolverWorkspace:
         if not 0 < self.max_topk <= hot_size:
             raise ValueError("HiSparse resolver TopK capacity must be positive and fit the Hot cache")
         self.native = _load_resolver()
-        self.native.hisparse_resolver_validate_scratch(hot_size, max_union_rows)
+        # The device kernel's UB scratch is only needed when that kernel runs.
+        # With the host Resolve path enabled every decode batch is dispatched to
+        # the host, so validating the device scratch here would reject
+        # configurations the host path supports: with MTP5 the union is
+        # 6 x topk, and `2 * hash + 2 * hot + 512` cannot hold both the union
+        # and the hot tag row in the arch22 UB budget.  Validate on first use of
+        # the device kernel instead, so an unusable device scratch still fails
+        # loudly if that path is ever taken.
+        self.device_scratch_validated = False
         # One resolved Host row per selected token, not per Hot-cache slot.
         self.first_refs = torch.empty(max_rows * self.max_topk, dtype=torch.int32, device=device)
         self.errors = torch.zeros((max_rows, 8), dtype=torch.int32, device=device)
@@ -258,6 +282,40 @@ class HiSparseNPUOps:
         Callers must destroy graphs before releasing or rebinding those owners.
         """
         rows, topk = arguments["global_indices"].shape
+        # Decode batches are bounded by the workspace's max_swap_rows
+        # (max_num_seqs x query length); larger row counts are prefill chunks,
+        # which stay on the native device resolver.  Deriving the bound from the
+        # workspace instead of a fixed row count keeps the host path available
+        # as concurrency grows.
+        if (
+            rows <= workspace.max_rows
+            and arguments["source_block_table"] is not None
+            and arguments["resident_block_table"] is not None
+            and arguments["hot_block_table"] is not None
+            # The host path emits the swap plan and the attention layout; it has
+            # no miss mask, no separate resolved output, and assumes a zero
+            # resident null block. Leave those requests on the device kernel.
+            and arguments["miss_mask"] is None
+            and arguments["resolved_global_indices"] is None
+            and arguments["resident_null_block"] == 0
+            and _host_resolve_enabled()
+        ):
+            from vllm_ascend.hisparse.host_bridge import host_resolve_graph
+
+            if host_resolve_graph(workspace, arguments, self.attention_block_stride, self.attention_capacity):
+                return
+        # The device resolver rewrites device_global_indices / lru_slots, so the
+        # host path's pinned state and cached slot inverse are stale from here
+        # on. Only touch the bridge when it is loaded, so a device-only run never
+        # loads the host library; the re-seed is enqueued after the kernel below.
+        host_bridge = sys.modules.get("vllm_ascend.hisparse.host_bridge")
+        if host_bridge is not None:
+            # The device kernel reads dgi/lru; the host path no longer mirrors
+            # them per step, so hand them over before it runs.
+            host_bridge.host_state_publish(workspace, arguments)
+        if not workspace.device_scratch_validated:
+            workspace.native.hisparse_resolver_validate_scratch(workspace.hot_size, workspace.max_union_rows)
+            workspace.device_scratch_validated = True
         resolved = workspace.first_refs[: rows * topk].view(rows, topk)
         workspace.native.hisparse_resolve_residency(
             arguments["global_indices"],
@@ -288,6 +346,8 @@ class HiSparseNPUOps:
             arguments["max_union_rows"],
             self.attention_capacity,
         )
+        if host_bridge is not None:
+            host_bridge.host_state_resync(workspace, arguments)
 
     def hisparse_gather_compact(
         self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts

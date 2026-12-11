@@ -3,6 +3,7 @@
 """Batch recycled Host-slot invalidation within Core's worker lifecycle."""
 
 import operator
+import sys
 
 import torch
 from vllm.distributed import get_tensor_model_parallel_rank
@@ -82,6 +83,11 @@ class RecycledGroupInvalidator:
         return owner
 
     def _launch(self, blocks, indices):
+        # This kernel writes device_global_indices, so the host-side pinned copy
+        # and the cached slot inverse are both stale from here on.
+        host_bridge = sys.modules.get("vllm_ascend.hisparse.host_bridge")
+        if host_bridge is not None:
+            host_bridge.host_state_resync_tables(self._tables)
         device_blocks = async_tensor_h2d(blocks, self._device, torch.int32)
         grid = (len(self._tables), indices.numel(), triton.cdiv(self._hot, _TILE))
         _invalidate_recycled_groups[grid](

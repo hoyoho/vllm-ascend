@@ -277,6 +277,18 @@ if(EXISTS "${ASCEND_HOME_PATH}/include/hixl/hixl.h")
   endif()
 endif()
 
+# HiSparse host-side Resolve: a plain C ABI loaded through ctypes, same shape as
+# engram_host_vmm.  A3 only, like the sparse KV cache offload it belongs to.
+if(SOC_VERSION MATCHES "ascend910_93.*")
+  find_package(Threads REQUIRED)
+  add_library(hisparse_host SHARED csrc/hisparse_host/host_resolver.cpp)
+  target_include_directories(hisparse_host PRIVATE ${ASCEND_HOME_PATH}/include)
+  target_link_directories(hisparse_host PRIVATE ${ASCEND_HOME_PATH}/lib64)
+  target_link_libraries(hisparse_host PRIVATE ascendcl Threads::Threads OpenMP::OpenMP_CXX)
+  add_dependencies(vllm_ascend_C hisparse_host)
+  install(TARGETS hisparse_host DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
+endif()
+
 if(SOC_VERSION MATCHES "ascend950")
   install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 else()
